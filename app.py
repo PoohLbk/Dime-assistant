@@ -36,7 +36,11 @@ def set_cache(key, value, ttl_seconds):
     _cache[key] = (value, time.time() + ttl_seconds)
 
 
-# --- CIRCUIT BREAKER FOR YAHOO CRUMB (401/429) ---
+# --- CIRCUIT BREAKER & TOGGLE FOR YAHOO CRUMB (401/429) ---
+# ปิดเป็นค่าเริ่มต้นบน Render เพื่อไม่ให้เสียเวลารอ HTTP 401 Invalid Crumb
+# ถ้าอยากเปิดใช้ (เช่น ตอนรันในเครื่องตัวเอง) ให้ตั้ง env: ENABLE_YAHOO_CRUMB=true
+ENABLE_YAHOO_CRUMB_FEATURES = os.environ.get("ENABLE_YAHOO_CRUMB", "false").lower() == "true"
+
 _yahoo_blocked_until = 0
 
 def _is_yahoo_crumb_blocked():
@@ -150,57 +154,59 @@ def fetch_history(clean_symbol, period, interval):
 
 
 def fetch_dividend_yield(clean_symbol):
+    if not ENABLE_YAHOO_CRUMB_FEATURES or _is_yahoo_crumb_blocked():
+        return 0.0
+
     cache_key = f"div:{clean_symbol}"
     cached = get_cache(cache_key)
     if cached is not None:
         return cached
 
-    if _is_yahoo_crumb_blocked():
-        return 0.0
-
     dividend_yield_pct = 0.0
     try:
         info = yf.Ticker(clean_symbol).info
+        if not info:  # โดน 401 yfinance จะคืน {} เงียบๆ
+            _mark_yahoo_crumb_blocked()
+            return 0.0
         div_yield = info.get("dividendYield") or info.get("yield")
         if div_yield is not None:
             dividend_yield_pct = float(div_yield * 100 if div_yield < 1 else div_yield)
         set_cache(cache_key, dividend_yield_pct, ttl_seconds=21600)  # Cache 6 ชั่วโมง
-    except Exception as e:
-        if "401" in str(e) or "429" in str(e) or "Crumb" in str(e):
-            _mark_yahoo_crumb_blocked()
+    except Exception:
+        _mark_yahoo_crumb_blocked()
         dividend_yield_pct = 0.0
 
     return dividend_yield_pct
 
 
 def fetch_quarterly_financials(clean_symbol):
+    if not ENABLE_YAHOO_CRUMB_FEATURES or _is_yahoo_crumb_blocked():
+        return []
+
     cache_key = f"qfin:{clean_symbol}"
     cached = get_cache(cache_key)
     if cached is not None:
         return cached
 
-    if _is_yahoo_crumb_blocked():
-        return []
-
     quarterly_financials = []
     try:
         q_df = yf.Ticker(clean_symbol).quarterly_financials
-        if not q_df.empty:
-            cols = q_df.columns[:4]
-            for col in cols:
-                date_str = col.strftime("%Y-Q%q") if hasattr(col, "strftime") else str(col)[:10]
-                rev = float(q_df.loc["Total Revenue", col]) if "Total Revenue" in q_df.index else 0.0
-                net_inc = float(q_df.loc["Net Income", col]) if "Net Income" in q_df.index else 0.0
-                quarterly_financials.append({
-                    "quarter": date_str,
-                    "revenue": round(rev / 1e6, 2),
-                    "net_income": round(net_inc / 1e6, 2),
-                })
-        set_cache(cache_key, quarterly_financials, ttl_seconds=21600)  # Cache 6 ชั่วโมง
-    except Exception as e:
-        if "401" in str(e) or "429" in str(e) or "Crumb" in str(e):
+        if q_df is None or q_df.empty:  # โดน 401 yfinance จะคืน empty DataFrame
             _mark_yahoo_crumb_blocked()
-        print("Quarterly Financials Error:", e)
+            return []
+        cols = q_df.columns[:4]
+        for col in cols:
+            date_str = col.strftime("%Y-Q%q") if hasattr(col, "strftime") else str(col)[:10]
+            rev = float(q_df.loc["Total Revenue", col]) if "Total Revenue" in q_df.index else 0.0
+            net_inc = float(q_df.loc["Net Income", col]) if "Net Income" in q_df.index else 0.0
+            quarterly_financials.append({
+                "quarter": date_str,
+                "revenue": round(rev / 1e6, 2),
+                "net_income": round(net_inc / 1e6, 2),
+            })
+        set_cache(cache_key, quarterly_financials, ttl_seconds=21600)  # Cache 6 ชั่วโมง
+    except Exception:
+        _mark_yahoo_crumb_blocked()
 
     return quarterly_financials
 
@@ -227,7 +233,7 @@ def analyze():
     clean_symbol = ticker_map.get(ticker_symbol, ticker_symbol)
 
     try:
-        # --- ดึงข้อมูลพร้อมกัน 4 งาน (Parallel) ---
+        # --- ดึงข้อมูลพร้อมกัน (Parallel) ---
         with ThreadPoolExecutor(max_workers=4) as executor:
             f_hist = executor.submit(fetch_history, clean_symbol, period, interval)
             f_div = executor.submit(fetch_dividend_yield, clean_symbol)
