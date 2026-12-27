@@ -1,4 +1,6 @@
 import os
+import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 import xml.etree.ElementTree as ET
 
@@ -17,6 +19,22 @@ nltk.download("vader_lexicon", quiet=True)
 app = Flask(__name__)
 sia = SentimentIntensityAnalyzer()
 
+# --- IN-MEMORY CACHE (TTL) ---
+_cache = {}
+
+def get_cache(key):
+    item = _cache.get(key)
+    if not item:
+        return None
+    value, expire_at = item
+    if time.time() < expire_at:
+        return value
+    del _cache[key]
+    return None
+
+def set_cache(key, value, ttl_seconds):
+    _cache[key] = (value, time.time() + ttl_seconds)
+
 
 def calculate_rsi(series, period=14):
     delta = series.diff()
@@ -26,9 +44,14 @@ def calculate_rsi(series, period=14):
     return 100 - (100 / (1 + rs))
 
 
-# --- 1. SCRAPE NEWS & SORT BY DATE (MOST RECENT FIRST) ---
+# --- 1. SCRAPE NEWS & SORT BY DATE (WITH 10-MIN CACHE) ---
 def scrape_news_vader(ticker_symbol):
-    # แมปชื่อบริษัทเพื่อให้ค้นหาข่าวใน Google News RSS ได้แม่นยำขึ้น
+    clean_ticker = ticker_symbol.upper().strip()
+    cache_key = f"news:{clean_ticker}"
+    cached = get_cache(cache_key)
+    if cached is not None:
+        return cached
+
     ticker_map = {
         "MU": "Micron Technology",
         "PLTR": "Palantir Technologies",
@@ -45,36 +68,28 @@ def scrape_news_vader(ticker_symbol):
         "SI=F": "Silver market",
         "BTC-USD": "Bitcoin crypto",
     }
-    
-    clean_ticker = ticker_symbol.upper().strip()
+
     search_term = ticker_map.get(clean_ticker, f"{clean_ticker} stock")
     parsed_news = []
 
     try:
-        # ดึง RSS โดยไม่ใช้ query constraint ซ้อน เพื่อป้องกันการได้ผลลัพธ์ว่างเปล่า
         rss_url = f"https://news.google.com/rss/search?q={search_term}&hl=en-US&gl=US&ceid=US:en"
         headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"}
-        res = requests.get(rss_url, headers=headers, timeout=5)
+        res = requests.get(rss_url, headers=headers, timeout=4)
 
         if res.status_code == 200:
             root = ET.fromstring(res.content)
             for item in root.findall(".//item"):
                 title_elem = item.find("title")
                 pubdate_elem = item.find("pubDate")
-
                 if title_elem is None or pubdate_elem is None:
                     continue
 
                 title = title_elem.text
-                clean_title = (
-                    title.rsplit(" - ", 1)[0] if " - " in title else title
-                )
+                clean_title = title.rsplit(" - ", 1)[0] if " - " in title else title
                 raw_date = pubdate_elem.text
 
                 dt_obj = datetime.min
-                formatted_time = raw_date
-                
-                # แปลงรูปแบบวันที่จาก Google News RSS อย่างยืดหยุ่น
                 try:
                     dt_obj = datetime.strptime(raw_date[5:25], "%d %b %Y %H:%M:%S")
                     formatted_time = dt_obj.strftime("%b-%d %I:%M%p")
@@ -87,8 +102,7 @@ def scrape_news_vader(ticker_symbol):
 
                 score = float(sia.polarity_scores(clean_title)["compound"])
                 sentiment = (
-                    "BULLISH"
-                    if score >= 0.05
+                    "BULLISH" if score >= 0.05
                     else ("BEARISH" if score <= -0.05 else "NEUTRAL")
                 )
 
@@ -100,16 +114,74 @@ def scrape_news_vader(ticker_symbol):
                     "score": round(score, 2),
                 })
 
-            # เรียงข่าวจากวันเวลาล่าสุดลงไปข้างล่าง (Most Recent First)
             parsed_news = sorted(parsed_news, key=lambda x: x["dt_obj"], reverse=True)[:15]
-
             for n in parsed_news:
                 del n["dt_obj"]
 
+        set_cache(cache_key, parsed_news, ttl_seconds=600)  # Cache 10 นาที
     except Exception as e:
         print("News Scrape Error:", e)
 
     return parsed_news
+
+
+# --- HELPER FUNCTIONS (WITH CACHE) ---
+def fetch_history(clean_symbol, period, interval):
+    cache_key = f"hist:{clean_symbol}:{period}:{interval}"
+    cached = get_cache(cache_key)
+    if cached is not None:
+        return cached
+
+    df = yf.Ticker(clean_symbol).history(period=period, interval=interval)
+    if not df.empty:
+        set_cache(cache_key, df, ttl_seconds=120)  # Cache 2 นาที
+    return df
+
+
+def fetch_dividend_yield(clean_symbol):
+    cache_key = f"div:{clean_symbol}"
+    cached = get_cache(cache_key)
+    if cached is not None:
+        return cached
+
+    dividend_yield_pct = 0.0
+    try:
+        info = yf.Ticker(clean_symbol).info
+        div_yield = info.get("dividendYield") or info.get("yield")
+        if div_yield is not None:
+            dividend_yield_pct = float(div_yield * 100 if div_yield < 1 else div_yield)
+    except Exception:
+        dividend_yield_pct = 0.0
+
+    set_cache(cache_key, dividend_yield_pct, ttl_seconds=21600)  # Cache 6 ชั่วโมง
+    return dividend_yield_pct
+
+
+def fetch_quarterly_financials(clean_symbol):
+    cache_key = f"qfin:{clean_symbol}"
+    cached = get_cache(cache_key)
+    if cached is not None:
+        return cached
+
+    quarterly_financials = []
+    try:
+        q_df = yf.Ticker(clean_symbol).quarterly_financials
+        if not q_df.empty:
+            cols = q_df.columns[:4]
+            for col in cols:
+                date_str = col.strftime("%Y-Q%q") if hasattr(col, "strftime") else str(col)[:10]
+                rev = float(q_df.loc["Total Revenue", col]) if "Total Revenue" in q_df.index else 0.0
+                net_inc = float(q_df.loc["Net Income", col]) if "Net Income" in q_df.index else 0.0
+                quarterly_financials.append({
+                    "quarter": date_str,
+                    "revenue": round(rev / 1e6, 2),
+                    "net_income": round(net_inc / 1e6, 2),
+                })
+    except Exception as e:
+        print("Quarterly Financials Error:", e)
+
+    set_cache(cache_key, quarterly_financials, ttl_seconds=21600)  # Cache 6 ชั่วโมง
+    return quarterly_financials
 
 
 @app.route("/")
@@ -134,40 +206,20 @@ def analyze():
     clean_symbol = ticker_map.get(ticker_symbol, ticker_symbol)
 
     try:
-        ticker_obj = yf.Ticker(clean_symbol)
-        df = ticker_obj.history(period=period, interval=interval)
+        # --- ดึงข้อมูลพร้อมกัน 4 งาน (Parallel) ---
+        with ThreadPoolExecutor(max_workers=4) as executor:
+            f_hist = executor.submit(fetch_history, clean_symbol, period, interval)
+            f_div = executor.submit(fetch_dividend_yield, clean_symbol)
+            f_qfin = executor.submit(fetch_quarterly_financials, clean_symbol)
+            f_news = executor.submit(scrape_news_vader, ticker_symbol)
+
+            df = f_hist.result().copy()
+            dividend_yield_pct = f_div.result()
+            quarterly_financials = f_qfin.result()
+            news_data = f_news.result()
 
         if df.empty:
             return jsonify({"error": f"ไม่พบข้อมูลสำหรับสัญลักษณ์ {ticker_symbol}"}), 404
-
-        # Dividend Yield Calculation
-        dividend_yield_pct = 0.0
-        try:
-            info = ticker_obj.info
-            div_yield = info.get("dividendYield") or info.get("yield")
-            if div_yield is not None:
-                dividend_yield_pct = float(div_yield * 100 if div_yield < 1 else div_yield)
-        except Exception:
-            dividend_yield_pct = 0.0
-
-        # --- 2. DYNAMIC QUARTERLY FINANCIALS (งบรายไตรมาส) ---
-        quarterly_financials = []
-        try:
-            q_df = ticker_obj.quarterly_financials
-            if not q_df.empty:
-                cols = q_df.columns[:4]
-                for col in cols:
-                    date_str = col.strftime("%Y-Q%q") if hasattr(col, "strftime") else str(col)[:10]
-                    rev = float(q_df.loc["Total Revenue", col]) if "Total Revenue" in q_df.index else 0.0
-                    net_inc = float(q_df.loc["Net Income", col]) if "Net Income" in q_df.index else 0.0
-
-                    quarterly_financials.append({
-                        "quarter": date_str,
-                        "revenue": round(rev / 1e6, 2),    # หน่วยล้าน
-                        "net_income": round(net_inc / 1e6, 2)
-                    })
-        except Exception as e:
-            print("Quarterly Financials Error:", e)
 
         df["EMA_20"] = df["Close"].ewm(span=20, adjust=False).mean()
         df["EMA_50"] = df["Close"].ewm(span=50, adjust=False).mean()
@@ -194,13 +246,12 @@ def analyze():
         gz_max = float(max(gz_top, gz_bottom))
         in_gz = bool(gz_min <= current_price <= gz_max)
 
-        # Supply / Demand Zones
         supply_top = float(swing_high)
         supply_bottom = float(max(df["Open"].iloc[last_h_idx], df["Close"].iloc[last_h_idx]))
         demand_bottom = float(swing_low)
         demand_top = float(min(df["Open"].iloc[last_l_idx], df["Close"].iloc[last_l_idx]))
 
-        # --- 3. SIGNAL DETECTION ENGINE ---
+        # --- SIGNAL DETECTION ENGINE ---
         signal_code = "HOLD"
         signal_text = "ยังไม่พบสัญญาณเทรดที่ชัดเจน ณ ตอนนี้ (เน้นถือหรือรอดูทรง)"
         signal_color = "#7A838D"
@@ -222,7 +273,6 @@ def analyze():
             signal_text = "⚠️ DANGER: หลุดแนวรับสำคัญและอยู่ในเทรนด์ขาลง แนะนำหลีกเลี่ยง"
             signal_color = "#FF1744"
 
-        # --- 4. AUTO STOP LOSS & TAKE PROFIT ---
         stop_loss = round(demand_bottom * 0.985, 2)
         take_profit = round(supply_top * 0.99, 2)
 
@@ -230,20 +280,17 @@ def analyze():
         reward = take_profit - current_price
         rr_ratio = round(reward / risk, 2) if risk > 0 else 0.0
 
-        # --- 5. AI MARKET ASSISTANT SUMMARY GENERATOR ---
-        news_data = scrape_news_vader(ticker_symbol)
         avg_score = float(np.mean([n["score"] for n in news_data])) if news_data else 0.0
         overall_sentiment = (
-            "OVERALL BULLISH"
-            if avg_score >= 0.05
+            "OVERALL BULLISH" if avg_score >= 0.05
             else ("OVERALL BEARISH" if avg_score <= -0.05 else "NEUTRAL")
         )
 
         trend_str = "ขาขึ้น (Bullish)" if is_uptrend else "ขาลง (Bearish)"
         gz_str = "พักตัวเข้าสู่ Golden Zone" if in_gz else "อยู่นอกกรอบ Golden Zone"
-        
+
         ai_summary = (
-            f"{ticker_symbol} มีแนวโน้มภาพรวมเป็น{trend_str} ข่าวรอบ 30 วันมีมุมมอง {overall_sentiment} (Score: +{avg_score:.3f}) "
+            f"{ticker_symbol} มีแนวโน้มภาพรวมเป็น{trend_str} ข่าวรอบ 30 วันมีมุมมอง {overall_sentiment} (Score: {avg_score:+.3f}) "
             f"ปัจจุบันราคาอยู่ที่ ${current_price:.2f} (RSI {current_rsi:.1f}) {gz_str} "
             f"แนะนำกรอบบริหารความเสี่ยง SL ที่ ${stop_loss:.2f} และเป้าทำกำไร TP ที่ ${take_profit:.2f} (RR 1:{rr_ratio})"
         )
@@ -285,7 +332,7 @@ def analyze():
             "news": news_data,
             "news_avg_score": round(avg_score, 3),
             "news_overall": overall_sentiment,
-            "quarterly_financials": quarterly_financials
+            "quarterly_financials": quarterly_financials,
         })
     except Exception as e:
         return jsonify({"error": str(e)}), 500
@@ -349,5 +396,5 @@ def screener():
 
 
 if __name__ == "__main__":
-  port = int(os.environ.get("PORT", 5000))
-  app.run(host="0.0.0.0", port=port, debug=False)
+    port = int(os.environ.get("PORT", 5000))
+    app.run(host="0.0.0.0", port=port, debug=False)
