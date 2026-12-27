@@ -36,6 +36,17 @@ def set_cache(key, value, ttl_seconds):
     _cache[key] = (value, time.time() + ttl_seconds)
 
 
+# --- CIRCUIT BREAKER FOR YAHOO CRUMB (401/429) ---
+_yahoo_blocked_until = 0
+
+def _is_yahoo_crumb_blocked():
+    return time.time() < _yahoo_blocked_until
+
+def _mark_yahoo_crumb_blocked(cooldown_seconds=1800):
+    global _yahoo_blocked_until
+    _yahoo_blocked_until = time.time() + cooldown_seconds
+
+
 def calculate_rsi(series, period=14):
     delta = series.diff()
     gain = (delta.where(delta > 0, 0)).rolling(window=period).mean()
@@ -125,7 +136,7 @@ def scrape_news_vader(ticker_symbol):
     return parsed_news
 
 
-# --- HELPER FUNCTIONS (WITH CACHE) ---
+# --- HELPER FUNCTIONS (WITH CACHE & CIRCUIT BREAKER) ---
 def fetch_history(clean_symbol, period, interval):
     cache_key = f"hist:{clean_symbol}:{period}:{interval}"
     cached = get_cache(cache_key)
@@ -144,16 +155,21 @@ def fetch_dividend_yield(clean_symbol):
     if cached is not None:
         return cached
 
+    if _is_yahoo_crumb_blocked():
+        return 0.0
+
     dividend_yield_pct = 0.0
     try:
         info = yf.Ticker(clean_symbol).info
         div_yield = info.get("dividendYield") or info.get("yield")
         if div_yield is not None:
             dividend_yield_pct = float(div_yield * 100 if div_yield < 1 else div_yield)
-    except Exception:
+        set_cache(cache_key, dividend_yield_pct, ttl_seconds=21600)  # Cache 6 ชั่วโมง
+    except Exception as e:
+        if "401" in str(e) or "429" in str(e) or "Crumb" in str(e):
+            _mark_yahoo_crumb_blocked()
         dividend_yield_pct = 0.0
 
-    set_cache(cache_key, dividend_yield_pct, ttl_seconds=21600)  # Cache 6 ชั่วโมง
     return dividend_yield_pct
 
 
@@ -162,6 +178,9 @@ def fetch_quarterly_financials(clean_symbol):
     cached = get_cache(cache_key)
     if cached is not None:
         return cached
+
+    if _is_yahoo_crumb_blocked():
+        return []
 
     quarterly_financials = []
     try:
@@ -177,10 +196,12 @@ def fetch_quarterly_financials(clean_symbol):
                     "revenue": round(rev / 1e6, 2),
                     "net_income": round(net_inc / 1e6, 2),
                 })
+        set_cache(cache_key, quarterly_financials, ttl_seconds=21600)  # Cache 6 ชั่วโมง
     except Exception as e:
+        if "401" in str(e) or "429" in str(e) or "Crumb" in str(e):
+            _mark_yahoo_crumb_blocked()
         print("Quarterly Financials Error:", e)
 
-    set_cache(cache_key, quarterly_financials, ttl_seconds=21600)  # Cache 6 ชั่วโมง
     return quarterly_financials
 
 
